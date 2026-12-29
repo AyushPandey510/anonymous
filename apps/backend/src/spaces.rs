@@ -13,6 +13,7 @@ use axum::{
 use chrono::{Duration, Utc};
 use rand::{distributions::Alphanumeric, seq::SliceRandom, Rng};
 use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
 use std::sync::Arc;
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
@@ -197,41 +198,11 @@ pub async fn discover_spaces(
     .await?;
     let joined_set: std::collections::HashSet<Uuid> = joined_ids.into_iter().map(|r| r.0).collect();
 
-    let spaces = sqlx::query_as::<
-        _,
-        (
-            Uuid,
-            String,
-            Option<String>,
-            String,
-            f64,
-            f64,
-            i32,
-            chrono::DateTime<chrono::Utc>,
-            i64,
-        ),
-    >(
-        r#"
-        SELECT
-            s.id, s.name, s.description, s.visibility::text, s.latitude, s.longitude,
-            s.radius_meters, s.created_at,
-            COUNT(DISTINCT sess.id) FILTER (
-                WHERE sess.status IN ('active', 'grace') AND sess.expires_at > now()
-            ) AS active_member_count
-        FROM activity.spaces s
-        LEFT JOIN activity.sessions sess ON sess.space_id = s.id
-        WHERE s.archived_at IS NULL AND s.visibility = 'public'
-        GROUP BY s.id
-        ORDER BY s.created_at DESC
-        "#,
-    )
-    .fetch_all(&state.pool)
-    .await?;
-
     let here = Point {
         latitude: query.latitude,
         longitude: query.longitude,
     };
+    let spaces = public_spaces_near(&state.pool, here).await?;
 
     let mut result: Vec<SpaceWithDistance> = spaces
         .into_iter()
@@ -277,6 +248,47 @@ pub async fn discover_spaces(
     });
 
     Ok(Json(result))
+}
+
+type DiscoverRow = (
+    Uuid,
+    String,
+    Option<String>,
+    String,
+    f64,
+    f64,
+    i32,
+    chrono::DateTime<chrono::Utc>,
+    i64,
+);
+
+/// Public spaces that could contain `here`. The bounding box lets PostgreSQL use
+/// `spaces_location_idx`; the caller still checks the exact distance.
+async fn public_spaces_near(pool: &PgPool, here: Point) -> Result<Vec<DiscoverRow>, sqlx::Error> {
+    let bounds = geofence::bounding_box(here, MAX_RADIUS_METERS as f64);
+    sqlx::query_as::<_, DiscoverRow>(
+        r#"
+        SELECT
+            s.id, s.name, s.description, s.visibility::text, s.latitude, s.longitude,
+            s.radius_meters, s.created_at,
+            COUNT(DISTINCT sess.id) FILTER (
+                WHERE sess.status IN ('active', 'grace') AND sess.expires_at > now()
+            ) AS active_member_count
+        FROM activity.spaces s
+        LEFT JOIN activity.sessions sess ON sess.space_id = s.id
+        WHERE s.archived_at IS NULL AND s.visibility = 'public'
+          AND s.latitude BETWEEN $1 AND $2
+          AND s.longitude BETWEEN $3 AND $4
+        GROUP BY s.id
+        ORDER BY s.created_at DESC
+        "#,
+    )
+    .bind(bounds.min_latitude)
+    .bind(bounds.max_latitude)
+    .bind(bounds.min_longitude)
+    .bind(bounds.max_longitude)
+    .fetch_all(pool)
+    .await
 }
 
 #[utoipa::path(post, path = "/spaces/{space_id}/join")]
@@ -838,6 +850,38 @@ fn normalize_invite_code(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{insert_space, insert_user};
+
+    #[sqlx::test]
+    #[ignore = "needs PostgreSQL"]
+    async fn discovery_loads_only_nearby_spaces(pool: PgPool) {
+        let mut ids = Vec::new();
+        for (latitude, longitude) in [
+            (19.0596, 72.8295), // here
+            (19.0600, 72.8300), // about 70 m away
+            (19.1596, 72.8295), // same longitude, 11 km north
+            (19.0596, 72.9295), // same latitude, 10 km east
+        ] {
+            let owner = insert_user(&pool).await;
+            ids.push(insert_space(&pool, owner, latitude, longitude).await);
+        }
+
+        let here = Point {
+            latitude: 19.0596,
+            longitude: 72.8295,
+        };
+        let mut found: Vec<_> = public_spaces_near(&pool, here)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|space| space.0)
+            .collect();
+
+        found.sort();
+        ids.truncate(2);
+        ids.sort();
+        assert_eq!(found, ids);
+    }
 
     #[test]
     fn validates_radius_cap() {

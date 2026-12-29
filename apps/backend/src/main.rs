@@ -7,6 +7,8 @@ mod geofence;
 mod models;
 mod moderation;
 mod spaces;
+#[cfg(test)]
+mod test_support;
 
 use crate::{app::build_router, config::Config};
 use anyhow::Context;

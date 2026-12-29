@@ -125,7 +125,7 @@ async fn effective_lifecycle_state<'a>(
     fallback: &'a str,
 ) -> ApiResult<&'a str> {
     let session = sqlx::query_as::<_, (String, DateTime<Utc>)>(
-        "SELECT status, expires_at FROM activity.sessions WHERE user_id = $1 AND space_id = $2 ORDER BY joined_at DESC LIMIT 1",
+        "SELECT status::text, expires_at FROM activity.sessions WHERE user_id = $1 AND space_id = $2 ORDER BY joined_at DESC LIMIT 1",
     )
     .bind(user_id)
     .bind(space_id)
@@ -207,6 +207,19 @@ fn round_one(value: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{insert_session, insert_space, insert_user};
+
+    #[sqlx::test]
+    #[ignore = "needs PostgreSQL"]
+    async fn reads_session_status_from_database(pool: sqlx::PgPool) {
+        let user = insert_user(&pool).await;
+        let space = insert_space(&pool, user, 19.0596, 72.8295).await;
+        insert_session(&pool, user, space).await;
+
+        let state = effective_lifecycle_state(&pool, user, space, "inside").await;
+
+        assert_eq!(state.ok(), Some("inside"));
+    }
 
     fn session(status: &str, minutes_from_now: i64) -> (String, DateTime<Utc>) {
         (

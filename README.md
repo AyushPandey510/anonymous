@@ -324,6 +324,13 @@ Pure-Rust unit tests (no DB required), ~20 across 8 modules:
 - Median smoothing spike rejection
 - Spoof detection speed computation
 
+Database tests are skipped by default. To include them, point `DATABASE_URL` at a PostgreSQL user that can create databases (each test uses its own temporary one):
+
+```bash
+cd apps/backend
+DATABASE_URL=postgres://user:password@localhost:5432/postgres cargo test -- --include-ignored
+```
+
 ---
 
 ## Frontend

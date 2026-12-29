@@ -16,6 +16,7 @@ use axum::{
 };
 use chrono::{Duration, Utc};
 use serde::Deserialize;
+use sqlx::PgPool;
 use std::sync::Arc;
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -95,8 +96,18 @@ pub async fn list_messages(
         return Err(ApiError::Forbidden);
     }
 
-    let messages = sqlx::query_as::<_, Message>(
+    Ok(Json(recent_messages(&state.pool, space_id, user_id).await?))
+}
+
+/// The newest messages in a space, returned oldest first for display.
+async fn recent_messages(
+    pool: &PgPool,
+    space_id: Uuid,
+    user_id: Uuid,
+) -> Result<Vec<Message>, sqlx::Error> {
+    sqlx::query_as::<_, Message>(
         r#"
+        SELECT * FROM (
         SELECT
             m.id, m.space_id, m.anonymous_id, m.content, m.reply_to, m.created_at,
             m.moderation_status::text,
@@ -118,16 +129,16 @@ pub async fn list_messages(
         FROM activity.messages m
         LEFT JOIN activity.messages r ON r.id = m.reply_to
         WHERE m.space_id = $1 AND m.deleted_at IS NULL AND m.moderation_status <> 'hidden'
-        ORDER BY m.created_at ASC
+        ORDER BY m.created_at DESC, m.id DESC
         LIMIT 100
+        ) recent
+        ORDER BY created_at ASC, id ASC
         "#,
     )
     .bind(space_id)
     .bind(user_id)
-    .fetch_all(&state.pool)
-    .await?;
-
-    Ok(Json(messages))
+    .fetch_all(pool)
+    .await
 }
 
 #[utoipa::path(post, path = "/spaces/{space_id}/messages", request_body = SendMessageRequest, responses((status = 200, body = Message)))]
@@ -438,6 +449,29 @@ async fn validate_reply_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{insert_session, insert_space, insert_user};
+
+    #[sqlx::test]
+    #[ignore = "needs PostgreSQL"]
+    async fn history_returns_newest_messages_oldest_first(pool: PgPool) {
+        let user = insert_user(&pool).await;
+        let space = insert_space(&pool, user, 19.0596, 72.8295).await;
+        let session = insert_session(&pool, user, space).await;
+        sqlx::query(
+            "INSERT INTO activity.messages (space_id, session_id, anonymous_id, content, created_at) SELECT $1, $2, 'tester', g::text, now() + g * interval '1 second' FROM generate_series(1, 150) g",
+        )
+        .bind(space)
+        .bind(session)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let messages = recent_messages(&pool, space, user).await.unwrap();
+
+        let contents: Vec<_> = messages.iter().map(|m| m.content.clone()).collect();
+        let expected: Vec<_> = (51..=150).map(|n| n.to_string()).collect();
+        assert_eq!(contents, expected);
+    }
 
     #[test]
     fn polls_require_distinct_nonempty_bounded_options() {
